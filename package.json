@@ -1,0 +1,51 @@
+{
+  "name": "salesforce-project",
+  "version": "1.0.0",
+  "description": "Salesforce project with modern CI/CD",
+  "main": "index.js",
+  "scripts": {
+    "lint": "sf scanner run --target force-app --format table",
+    "lint:fix": "sf scanner run --target force-app --format table --severity-threshold 3",
+    "test": "sf apex run test --code-coverage --result-format human",
+    "test:unit": "npm run test:jest",
+    "test:jest": "jest",
+    "prettier": "prettier --write \"**/*.{cls,cmp,component,css,html,js,json,md,page,trigger,xml,yaml,yml}\"",
+    "prettier:verify": "prettier --list-different \"**/*.{cls,cmp,component,css,html,js,json,md,page,trigger,xml,yaml,yml}\"",
+    "postinstall": "husky install"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/username/salesforce-project.git"
+  },
+  "keywords": [
+    "salesforce",
+    "sfdx",
+    "lwc",
+    "apex"
+  ],
+  "author": "Your Name",
+  "license": "MIT",
+  "devDependencies": {
+    "@salesforce/cli": "^2.0.0",
+    "@prettier/plugin-xml": "^3.2.0",
+    "eslint": "^8.57.0",
+    "eslint-config-prettier": "^9.1.0",
+    "eslint-plugin-import": "^2.29.1",
+    "husky": "^8.0.3",
+    "jest": "^29.7.0",
+    "lint-staged": "^15.2.0",
+    "prettier": "^3.2.5"
+  },
+  "lint-staged": {
+    "**/*.{cls,cmp,component,css,html,js,json,md,page,trigger,xml,yaml,yml}": [
+      "prettier --write"
+    ],
+    "**/*.{js,ts}": [
+      "eslint --fix"
+    ]
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=8.0.0"
+  }
+}

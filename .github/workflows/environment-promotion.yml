@@ -1,0 +1,202 @@
+name: 🔄 Environment Promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_environment:
+        description: 'Source Environment'
+        required: true
+        type: choice
+        options:
+          - development
+          - preprod
+      target_environment:
+        description: 'Target Environment'
+        required: true
+        type: choice
+        options:
+          - preprod
+          - production
+      promotion_type:
+        description: 'Promotion Type'
+        required: true
+        type: choice
+        options:
+          - validate_only
+          - full_deployment
+      package_override:
+        description: 'Package override (leave empty for auto-detection)'
+        required: false
+
+env:
+  SFDX_DISABLE_DNS_CHECK: true
+  SFDX_USE_GENERIC_UNIX_KEYCHAIN: true
+  SFDX_LOG_LEVEL: DEBUG
+
+jobs:
+  validate-promotion:
+    name: 🔍 Validate Promotion Path
+    runs-on: ubuntu-latest
+    outputs:
+      source-package: ${{ steps.validation.outputs.source-package }}
+      target-package: ${{ steps.validation.outputs.target-package }}
+      is-valid: ${{ steps.validation.outputs.is-valid }}
+      
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+        
+      - name: 🔍 Validate Promotion Logic
+        id: validation
+        run: |
+          SOURCE="${{ inputs.source_environment }}"
+          TARGET="${{ inputs.target_environment }}"
+          
+          # Promotion path validation
+          case "$SOURCE->$TARGET" in
+            "development->preprod"|"preprod->production")
+              echo "✅ Valid promotion path: $SOURCE -> $TARGET"
+              IS_VALID="true"
+              ;;
+            "development->production")
+              echo "⚠️ Skipping intermediate environment: $SOURCE -> $TARGET"
+              IS_VALID="true"
+              ;;
+            *)
+              echo "❌ Invalid promotion path: $SOURCE -> $TARGET"
+              IS_VALID="false"
+              ;;
+          esac
+          
+          # Package detection
+          if [[ -n "${{ inputs.package_override }}" ]]; then
+            SOURCE_PACKAGE="manifests/${{ inputs.package_override }}"
+            TARGET_PACKAGE="manifests/${{ inputs.package_override }}"
+          else
+            SOURCE_PACKAGE="manifests/package_${SOURCE}.xml"
+            TARGET_PACKAGE="manifests/package_${TARGET}.xml"
+          fi
+          
+          echo "source-package=$SOURCE_PACKAGE" >> $GITHUB_OUTPUT
+          echo "target-package=$TARGET_PACKAGE" >> $GITHUB_OUTPUT
+          echo "is-valid=$IS_VALID" >> $GITHUB_OUTPUT
+          
+          if [[ "$IS_VALID" == "false" ]]; then
+            exit 1
+          fi
+
+  retrieve-from-source:
+    name: 📥 Retrieve from ${{ inputs.source_environment }}
+    runs-on: ubuntu-latest
+    needs: validate-promotion
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🔧 Install Salesforce CLI
+        run: |
+          npm install -g @salesforce/cli
+          sf --version
+
+      - name: 🔑 Authenticate to Source
+        run: |
+          echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', inputs.source_environment)] }}" | base64 -d > ./source.key
+          sf org login jwt \
+            --client-id "${{ secrets[format('SF_{0}_CLIENT_ID', inputs.source_environment)] }}" \
+            --jwt-key-file ./source.key \
+            --username "${{ secrets[format('SF_{0}_USERNAME', inputs.source_environment)] }}" \
+            --alias source-org \
+            --instance-url "${{ secrets[format('SF_{0}_INSTANCE_URL', inputs.source_environment)] }}"
+
+      - name: 📥 Retrieve Metadata
+        run: |
+          sf project retrieve start \
+            --manifest "${{ needs.validate-promotion.outputs.source-package }}" \
+            --target-org source-org \
+            --zip-file-name promotion-package.zip
+
+      - name: 📦 Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-metadata
+          path: promotion-package.zip
+          retention-days: 1
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: rm -f ./source.key
+
+  deploy-to-target:
+    name: 🚀 Deploy to ${{ inputs.target_environment }}
+    runs-on: ubuntu-latest
+    needs: [validate-promotion, retrieve-from-source]
+    environment: 
+      name: promotion-${{ inputs.target_environment }}
+      
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 📦 Download Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: promotion-metadata
+
+      - name: 🔧 Install Salesforce CLI
+        run: |
+          npm install -g @salesforce/cli
+          sf --version
+
+      - name: 🔑 Authenticate to Target
+        run: |
+          echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', inputs.target_environment)] }}" | base64 -d > ./target.key
+          sf org login jwt \
+            --client-id "${{ secrets[format('SF_{0}_CLIENT_ID', inputs.target_environment)] }}" \
+            --jwt-key-file ./target.key \
+            --username "${{ secrets[format('SF_{0}_USERNAME', inputs.target_environment)] }}" \
+            --alias target-org \
+            --instance-url "${{ secrets[format('SF_{0}_INSTANCE_URL', inputs.target_environment)] }}"
+
+      - name: 🚀 Deploy Metadata
+        run: |
+          # Determine deployment command based on promotion type
+          if [[ "${{ inputs.promotion_type }}" == "validate_only" ]]; then
+            echo "🔍 Validating deployment..."
+            sf project deploy validate \
+              --zip-file promotion-package.zip \
+              --target-org target-org \
+              --test-level RunLocalTests \
+              --wait 30
+          else
+            echo "🚀 Deploying metadata..."
+            sf project deploy start \
+              --zip-file promotion-package.zip \
+              --target-org target-org \
+              --test-level RunLocalTests \
+              --wait 30
+          fi
+
+      - name: 📢 Promotion Notification
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: ${{ secrets.SLACK_CHANNEL }}
+          text: |
+            🔄 *Environment Promotion ${{ job.status == 'success' && 'COMPLETED' || 'FAILED' }}* 🔄
+            
+            *Promotion Details:*
+            • Source: *${{ inputs.source_environment }}*
+            • Target: *${{ inputs.target_environment }}*
+            • Type: ${{ inputs.promotion_type }}
+            • Status: ${{ job.status }}
+            • Initiated by: ${{ github.actor }}
+            
+            🔗 <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Details>
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: rm -f ./target.key

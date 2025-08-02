@@ -1,0 +1,177 @@
+name: 🔄 Rollback Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Environment to rollback'
+        required: true
+        type: choice
+        options:
+          - development
+          - preprod
+          - production
+      rollback_type:
+        description: 'Rollback method'
+        required: true
+        type: choice
+        options:
+          - destructive_changes
+          - previous_package
+          - git_revision
+      git_revision:
+        description: 'Git commit SHA (for git_revision type)'
+        required: false
+      package_file:
+        description: 'Package file (for previous_package type)'
+        required: false
+      rollback_reason:
+        description: 'Reason for rollback'
+        required: true
+
+env:
+  SFDX_DISABLE_DNS_CHECK: true
+  SFDX_USE_GENERIC_UNIX_KEYCHAIN: true
+  SFDX_LOG_LEVEL: DEBUG
+
+jobs:
+  rollback-approval:
+    name: 🔍 Rollback Validation
+    runs-on: ubuntu-latest
+    environment: 
+      name: rollback-${{ inputs.target_environment }}
+      
+    steps:
+      - name: 📋 Log Rollback Details
+        run: |
+          echo "🔄 ROLLBACK INITIATED"
+          echo "Environment: ${{ inputs.target_environment }}"
+          echo "Type: ${{ inputs.rollback_type }}"
+          echo "Git Revision: ${{ inputs.git_revision }}"
+          echo "Package: ${{ inputs.package_file }}"
+          echo "Reason: ${{ inputs.rollback_reason }}"
+          echo "Initiated by: ${{ github.actor }}"
+
+      - name: ⚠️ Production Rollback Warning
+        if: inputs.target_environment == 'production'
+        run: |
+          echo "🚨 WARNING: Production rollback requires additional approval"
+          echo "This action will modify the production environment"
+          echo "Ensure all stakeholders are notified"
+
+  execute-rollback:
+    name: 🔄 Execute Rollback
+    runs-on: ubuntu-latest
+    needs: rollback-approval
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🔄 Checkout Specific Revision
+        if: inputs.rollback_type == 'git_revision'
+        run: |
+          git checkout ${{ inputs.git_revision }}
+
+      - name: 🔧 Install Salesforce CLI
+        run: |
+          npm install -g @salesforce/cli
+          sf --version
+
+      - name: 🔑 Setup JWT Authentication
+        run: |
+          echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', inputs.target_environment)] }}" | base64 -d > ./server.key
+
+      - name: 🏗️ Authenticate to Salesforce
+        run: |
+          sf org login jwt \
+            --client-id "${{ secrets[format('SF_{0}_CLIENT_ID', inputs.target_environment)] }}" \
+            --jwt-key-file ./server.key \
+            --username "${{ secrets[format('SF_{0}_USERNAME', inputs.target_environment)] }}" \
+            --alias rollback-org \
+            --instance-url "${{ secrets[format('SF_{0}_INSTANCE_URL', inputs.target_environment)] }}"
+
+      - name: 🗑️ Generate Destructive Changes
+        if: inputs.rollback_type == 'destructive_changes'
+        run: |
+          mkdir -p destructive
+          cat > destructive/destructiveChanges.xml << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Package xmlns="http://soap.sforce.com/2006/04/metadata">
+              <!-- Add components to be removed -->
+              <types>
+                  <members>ComponentToRemove</members>
+                  <n>ApexClass</n>
+              </types>
+              <version>63.0</version>
+          </Package>
+          EOF
+          
+          cat > destructive/package.xml << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Package xmlns="http://soap.sforce.com/2006/04/metadata">
+              <version>63.0</version>
+          </Package>
+          EOF
+
+      - name: 🔄 Execute Rollback
+        run: |
+          case "${{ inputs.rollback_type }}" in
+            "destructive_changes")
+              echo "🗑️ Deploying destructive changes..."
+              sf project deploy start \
+                --manifest destructive/package.xml \
+                --post-destructive-changes destructive/destructiveChanges.xml \
+                --target-org rollback-org \
+                --test-level NoTestRun \
+                --wait 30
+              ;;
+            "previous_package")
+              echo "📦 Deploying previous package..."
+              PACKAGE_FILE="${{ inputs.package_file }}"
+              if [[ -z "$PACKAGE_FILE" ]]; then
+                PACKAGE_FILE="manifests/package_${{ inputs.target_environment }}.xml"
+              fi
+              sf project deploy start \
+                --manifest "$PACKAGE_FILE" \
+                --target-org rollback-org \
+                --test-level RunLocalTests \
+                --wait 30
+              ;;
+            "git_revision")
+              echo "🔄 Deploying from git revision..."
+              sf project deploy start \
+                --manifest "manifests/package_${{ inputs.target_environment }}.xml" \
+                --target-org rollback-org \
+                --test-level RunLocalTests \
+                --wait 30
+              ;;
+          esac
+
+      - name: 📢 Rollback Notification
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: ${{ secrets.SLACK_EMERGENCY_CHANNEL || secrets.SLACK_CHANNEL }}
+          text: |
+            🔄 *ROLLBACK ${{ job.status == 'success' && 'COMPLETED' || 'FAILED' }}* 🔄
+            
+            *Rollback Details:*
+            • Environment: *${{ inputs.target_environment }}*
+            • Type: ${{ inputs.rollback_type }}
+            • Status: ${{ job.status }}
+            • Initiated by: ${{ github.actor }}
+            
+            *Reason:*
+            ${{ inputs.rollback_reason }}
+            
+            🔗 <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Details>
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: rm -f ./server.key

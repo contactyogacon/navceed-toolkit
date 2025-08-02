@@ -1,0 +1,35 @@
+# Navceed CI/CD Configuration
+# =================================
+# Configurable settings for the Navceed CI/CD pipeline
+# Last updated: 2025-08-02
+
+# Branch Validation Settings
+branch_validation:
+  # Enable/disable branch source validation
+  # Set to false if preprod has gained commits or for emergency workflows
+  enabled: true
+  
+  # Maximum commits a feature branch can be ahead of main
+  # Branches created from preprod typically have 500+ commits ahead
+  # Branches created from main typically have <50 commits ahead
+  divergence_threshold: 100
+
+# Code Quality Thresholds  
+quality:
+  # Minimum code coverage percentage required for deployment
+  coverage_threshold: 80
+
+# Salesforce Configuration
+salesforce:
+  # Secrets naming pattern - allows customization of secret names
+  # Default: SF_{ENV}_CLIENT_ID, SF_{ENV}_PRIVATE_KEY, etc.
+  secrets_prefix: "SF"
+  
+  # Manifest files location and naming pattern
+  manifest_path: "manifests"
+  manifest_pattern: "package_{branch}.xml"
+  
+  # Deployment timing settings
+  polling_interval: 30          # Seconds between deployment status checks
+  deployment_timeout: 1800      # Max seconds to wait for deployment
+  test_timeout: 3600           # Max seconds to wait for tests

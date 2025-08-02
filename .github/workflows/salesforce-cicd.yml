@@ -1,0 +1,534 @@
+name: 🚀 Salesforce CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ preprod ]
+    types: [labeled]
+
+env:
+  # Salesforce CLI Configuration
+  SFDX_DISABLE_DNS_CHECK: true
+  SFDX_USE_GENERIC_UNIX_KEYCHAIN: true
+  SFDX_LOG_LEVEL: DEBUG
+
+jobs:
+  # ===================================================================
+  # JOB 1: Environment Detection & Setup
+  # ===================================================================
+  detect-environment:
+    name: 🔍 Detect Target Environment
+    runs-on: ubuntu-latest
+    outputs:
+      target-env: ${{ steps.env-detection.outputs.target-env }}
+      source-branch: ${{ steps.env-detection.outputs.source-branch }}
+      deploy-type: ${{ steps.env-detection.outputs.deploy-type }}
+      test-level: ${{ steps.env-detection.outputs.test-level }}
+      package-file: ${{ steps.env-detection.outputs.package-file }}
+      divergence-threshold: ${{ steps.load-config.outputs.divergence-threshold }}
+      coverage-threshold: ${{ steps.load-config.outputs.coverage-threshold }}
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 📋 Load Configuration
+        id: load-config
+        run: |
+          # Load configuration from .navceed/config.yml
+          if [[ -f ".navceed/config.yml" ]]; then
+            # Extract values using yq or basic parsing
+            DIVERGENCE_THRESHOLD=$(grep -A 5 "branch_validation:" .navceed/config.yml | grep "divergence_threshold:" | sed 's/.*divergence_threshold: *\([0-9]*\).*/\1/')
+            COVERAGE_THRESHOLD=$(grep -A 5 "quality:" .navceed/config.yml | grep "coverage_threshold:" | sed 's/.*coverage_threshold: *\([0-9]*\).*/\1/')
+            
+            # Set defaults if parsing fails
+            DIVERGENCE_THRESHOLD=${DIVERGENCE_THRESHOLD:-450}
+            COVERAGE_THRESHOLD=${COVERAGE_THRESHOLD:-80}
+            
+            echo "divergence-threshold=$DIVERGENCE_THRESHOLD" >> $GITHUB_OUTPUT
+            echo "coverage-threshold=$COVERAGE_THRESHOLD" >> $GITHUB_OUTPUT
+            
+            echo "✅ Configuration loaded:"
+            echo "  📈 Divergence Threshold: $DIVERGENCE_THRESHOLD commits"
+            echo "  📊 Coverage Threshold: $COVERAGE_THRESHOLD%"
+          else
+            echo "⚠️ Config file not found, using defaults"
+            echo "divergence-threshold=450" >> $GITHUB_OUTPUT
+            echo "coverage-threshold=80" >> $GITHUB_OUTPUT
+          fi
+      - name: 📋 Environment Detection Logic
+        id: env-detection
+        run: |
+          echo "Event: ${{ github.event_name }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Base Ref: ${{ github.base_ref }}"
+          echo "Head Ref: ${{ github.head_ref }}"
+          
+          # Determine target environment based on branch and event
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            TARGET_ENV="production"
+            # Extract feature branch name from merge commit message (no fallback)
+            SOURCE_BRANCH=$(echo "${{ github.event.head_commit.message }}" | grep -oP 'from \K[^/]+/[^/]+' | cut -d'/' -f2)
+            
+            # Fail if no feature branch extracted (not a PR merge)
+            if [[ -z "$SOURCE_BRANCH" ]]; then
+              echo "❌ Error: Could not extract feature branch from merge commit."
+              echo "❌ This suggests a direct push to main, which is not supported."
+              echo "❌ Only PR merges to main are allowed."
+              exit 1
+            fi
+            
+            DEPLOY_TYPE="validate"
+            TEST_LEVEL="RunLocalTests"
+          elif [[ "${{ github.event_name }}" == "pull_request" && "${{ github.base_ref }}" == "preprod" && "${{ contains(github.event.pull_request.labels.*.name, 'Ready for PreProd') }}" == "true" ]]; then
+            TARGET_ENV="preprod"
+            SOURCE_BRANCH="${{ github.head_ref }}"
+            DEPLOY_TYPE="deploy"
+            TEST_LEVEL="RunLocalTests"
+          else
+            echo "⚠️ No matching trigger conditions - skipping deployment"
+            exit 0
+          fi
+          
+          # Package file based on source branch
+          PACKAGE_FILE="manifests/package_${SOURCE_BRANCH}.xml"
+          
+          echo "target-env=$TARGET_ENV" >> $GITHUB_OUTPUT
+          echo "source-branch=$SOURCE_BRANCH" >> $GITHUB_OUTPUT
+          echo "deploy-type=$DEPLOY_TYPE" >> $GITHUB_OUTPUT
+          echo "test-level=$TEST_LEVEL" >> $GITHUB_OUTPUT
+          echo "package-file=$PACKAGE_FILE" >> $GITHUB_OUTPUT
+          
+          echo "🎯 Target Environment: $TARGET_ENV"
+          echo "🌿 Source Branch: $SOURCE_BRANCH"
+          echo "🚀 Deploy Type: $DEPLOY_TYPE"
+          echo "🧪 Test Level: $TEST_LEVEL"
+          echo "📦 Package File: $PACKAGE_FILE"
+
+  # ===================================================================
+  # JOB 2: Branch Source Validation  
+  # ===================================================================
+  validate-branch-source:
+    name: 🔍 Validate Branch Source
+    runs-on: ubuntu-latest
+    needs: [detect-environment]
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - name: 🔍 Validate Branch Source
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const branchName = '${{ needs.detect-environment.outputs.source-branch }}';
+            const prNumber = '${{ github.event.number }}';
+            
+            // Check if branch requires validation (feature/feat/release)
+            const requiresValidation = branchName.startsWith('feature') || 
+                                     branchName.startsWith('feat') || 
+                                     branchName.startsWith('release');
+            
+            if (!requiresValidation) {
+              console.log(`✅ Branch '${branchName}' does not require validation (not feature/feat/release)`);
+              return;
+            }
+            
+            console.log(`🔍 Validating branch source for: ${branchName}`);
+            
+            try {
+              // Get branch comparison: main vs current branch
+              const comparison = await github.rest.repos.compareCommits({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                base: 'main',
+                head: branchName
+              });
+              
+              const commitsAhead = comparison.data.ahead_by || 0;
+              const commitsBehind = comparison.data.behind_by || 0;
+              
+              console.log(`📊 Branch analysis:`);
+              console.log(`   • Commits ahead of main: ${commitsAhead}`);
+              console.log(`   • Commits behind main: ${commitsBehind}`);
+              
+              // Validation logic: branches from main should have reasonable commits ahead
+              // Branches from preprod would have hundreds of commits ahead
+              const maxCommitsAhead = ${{ needs.detect-environment.outputs.divergence-threshold }};
+              
+              if (commitsAhead <= maxCommitsAhead) {
+                console.log(`✅ Branch validation PASSED: ${commitsAhead} commits ahead of main (max: ${maxCommitsAhead})`);
+                console.log(`✅ Branch '${branchName}' was created from 'main' ✓`);
+              } else {
+                const errorMsg = `❌ Branch validation FAILED: Branch '${branchName}' is ${commitsAhead} commits ahead of main (max: ${maxCommitsAhead}). This suggests it was created from 'preprod' instead of 'main'.`;
+                console.error(errorMsg);
+                console.log(`🔧 To fix: Create a new branch from 'main'`);
+                
+                // Add PR comment with detailed explanation
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNumber,
+                  body: `## 🚨 Branch Source Validation Failed
+                  
+**❌ Issue:** Branch \`${branchName}\` appears to be created from \`preprod\` instead of \`main\`.
+
+**📊 Analysis:**
+- **Commits ahead of main:** ${commitsAhead} (max allowed: ${maxCommitsAhead})
+- **Commits behind main:** ${commitsBehind}
+
+**🔧 Resolution:**
+1. Create a new branch from \`main\`: \`git checkout main && git pull && git checkout -b ${branchName}-from-main\`
+2. Cherry-pick your changes: \`git cherry-pick <your-commits>\`
+3. Create a new PR with the corrected branch
+
+**Why this matters:** Branches created from \`preprod\` contain hundreds of unrelated commits, making code review difficult and deployments risky.
+
+---
+*🤖 Automated validation by Navceed CI/CD*`
+                });
+                
+                throw new Error(errorMsg);
+              }
+              
+            } catch (error) {
+              console.error(`❌ Branch validation error: ${error.message}`);
+              throw error;
+            }
+
+  # ===================================================================
+  # JOB 3: Salesforce Deployment
+  # ===================================================================
+  salesforce-deploy:
+    name: 🚀 Deploy to ${{ needs.detect-environment.outputs.target-env }}
+    runs-on: ubuntu-latest
+    needs: [detect-environment, validate-branch-source]
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 📦 Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: 🔧 Install Salesforce CLI
+        run: |
+          npm install -g @salesforce/cli
+          sf --version
+
+      - name: 🔑 Setup JWT Authentication
+        run: |
+          # Get environment-specific secrets
+          ENV_NAME="${{ needs.detect-environment.outputs.target-env }}"
+          ENV_NAME_UPPER=$(echo "$ENV_NAME" | tr '[:lower:]' '[:upper:]')
+          
+          # Check if secrets exist for this environment
+          CLIENT_ID="${{ secrets[format('SF_{0}_CLIENT_ID', env.ENV_NAME_UPPER)] }}"
+          if [[ -z "$CLIENT_ID" ]]; then
+            echo "⚠️ Warning: No secrets found for $ENV_NAME environment"
+            echo "Expected secrets: SF_${ENV_NAME_UPPER}_CLIENT_ID, SF_${ENV_NAME_UPPER}_PRIVATE_KEY, etc."
+            echo "Skipping deployment to $ENV_NAME"
+            exit 0
+          fi
+          
+          # Setup private key
+          echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', env.ENV_NAME_UPPER)] }}" | base64 -d > ./server.key
+        env:
+          ENV_NAME_UPPER: ${{ needs.detect-environment.outputs.target-env }}
+
+      - name: 🏗️ Authenticate to Salesforce
+        run: |
+          ENV_NAME="${{ needs.detect-environment.outputs.target-env }}"
+          ENV_NAME_UPPER=$(echo "$ENV_NAME" | tr '[:lower:]' '[:upper:]')
+          
+          # Skip if no secrets (already checked in previous step)
+          CLIENT_ID="${{ secrets[format('SF_{0}_CLIENT_ID', env.ENV_NAME_UPPER)] }}"
+          if [[ -z "$CLIENT_ID" ]]; then
+            echo "Skipping authentication - no secrets for $ENV_NAME"
+            exit 0
+          fi
+          
+          sf org login jwt \
+            --client-id "${{ secrets[format('SF_{0}_CLIENT_ID', env.ENV_NAME_UPPER)] }}" \
+            --jwt-key-file ./server.key \
+            --username "${{ secrets[format('SF_{0}_USERNAME', env.ENV_NAME_UPPER)] }}" \
+            --alias target-org \
+            --instance-url "${{ secrets[format('SF_{0}_INSTANCE_URL', env.ENV_NAME_UPPER)] }}"
+        env:
+          ENV_NAME_UPPER: ${{ needs.detect-environment.outputs.target-env }}
+
+      - name: 📦 Validate Package Manifest
+        run: |
+          PACKAGE_FILE="${{ needs.detect-environment.outputs.package-file }}"
+          if [[ ! -f "$PACKAGE_FILE" ]]; then
+            echo "❌ Error: Package manifest ($PACKAGE_FILE) not found!"
+            echo "📁 Available manifests:"
+            ls -la manifests/ || echo "No manifests directory found"
+            exit 1
+          fi
+          echo "✅ Package manifest validated: $PACKAGE_FILE"
+
+      - name: 🚀 Deploy/Validate to Salesforce
+        id: deploy
+        run: |
+          # Skip if no authentication (no secrets)
+          ENV_NAME="${{ needs.detect-environment.outputs.target-env }}"
+          ENV_NAME_UPPER=$(echo "$ENV_NAME" | tr '[:lower:]' '[:upper:]')
+          CLIENT_ID="${{ secrets[format('SF_{0}_CLIENT_ID', env.ENV_NAME_UPPER)] }}"
+          
+          if [[ -z "$CLIENT_ID" ]]; then
+            echo "⚠️ Skipping deployment - no Salesforce secrets configured for $ENV_NAME"
+            echo "deploy-status=skipped" >> $GITHUB_OUTPUT
+            echo "deploy-id=no-secrets" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          PACKAGE_FILE="${{ needs.detect-environment.outputs.package-file }}"
+          TEST_LEVEL="${{ needs.detect-environment.outputs.test-level }}"
+          DEPLOY_TYPE="${{ needs.detect-environment.outputs.deploy-type }}"
+          
+          echo "🎯 Target: ${{ needs.detect-environment.outputs.target-env }}"
+          echo "📦 Package: $PACKAGE_FILE"
+          echo "🧪 Test Level: $TEST_LEVEL"
+          echo "🚀 Deploy Type: $DEPLOY_TYPE"
+          
+          # Start ASYNC deployment with monitoring
+          if [[ "$DEPLOY_TYPE" == "validate" ]]; then
+            echo "🔍 Starting async validation..."
+            DEPLOY_OUTPUT=$(sf project deploy validate \
+              --manifest "$PACKAGE_FILE" \
+              --target-org target-org \
+              --test-level "$TEST_LEVEL" \
+              --coverage-formatters json \
+              --results-dir "coverage" \
+              --json \
+              --async \
+              --verbose)
+          else
+            echo "🚀 Starting async deployment..."
+            DEPLOY_OUTPUT=$(sf project deploy start \
+              --manifest "$PACKAGE_FILE" \
+              --target-org target-org \
+              --test-level "$TEST_LEVEL" \
+              --coverage-formatters json \
+              --results-dir "coverage" \
+              --json \
+              --async \
+              --verbose)
+          fi
+          
+          echo "Deploy output: $DEPLOY_OUTPUT"
+          
+          # Parse deployment ID
+          DEPLOY_ID=$(echo "$DEPLOY_OUTPUT" | jq -r '.result.id // "unknown"')
+          
+          if [[ "$DEPLOY_ID" == "unknown" || -z "$DEPLOY_ID" ]]; then
+            echo "❌ Failed to start deployment, no deployment ID retrieved."
+            exit 1
+          fi
+          
+          echo "✅ Deployment started. ID: $DEPLOY_ID"
+          
+          # Monitor deployment status with polling
+          DEPLOY_STATUS="InProgress"
+          while [[ "$DEPLOY_STATUS" == "InProgress" ]]; do
+            DEPLOY_STATUS_OUTPUT=$(sf project deploy report --job-id $DEPLOY_ID --target-org target-org --json)
+            
+            if echo "$DEPLOY_STATUS_OUTPUT" | grep -q '"status": "Succeeded"'; then
+              DEPLOY_STATUS="Succeeded"
+            elif echo "$DEPLOY_STATUS_OUTPUT" | grep -q '"status": "Failed"'; then
+              DEPLOY_STATUS="Failed"
+            fi
+            
+            echo "Current deployment status: $DEPLOY_STATUS"
+            if [[ "$DEPLOY_STATUS" == "InProgress" ]]; then
+              sleep 30 # Wait for 30 seconds before checking again
+            fi
+          done
+          
+          # Print complete deployment output
+          echo "Complete deployment status output:"
+          echo "$DEPLOY_STATUS_OUTPUT" | jq '.'
+          
+          # Calculate overall code coverage and validate threshold requirement
+          if [[ "$DEPLOY_STATUS" == "Succeeded" ]]; then
+            TOTAL_LOCATIONS=$(echo "$DEPLOY_STATUS_OUTPUT" | jq '[.result.details.runTestResult.codeCoverage[]?.numLocations // 0] | add // 0')
+            TOTAL_COVERED=$(echo "$DEPLOY_STATUS_OUTPUT" | jq '[.result.details.runTestResult.codeCoverage[]? | (.numLocations // 0) - (.numLocationsNotCovered // 0)] | add // 0')
+            
+            if [[ "$TOTAL_LOCATIONS" -gt 0 ]]; then
+              CODE_COVERAGE=$(echo "scale=2; ($TOTAL_COVERED / $TOTAL_LOCATIONS) * 100" | bc)
+              COVERAGE_THRESHOLD="${{ needs.detect-environment.outputs.coverage-threshold }}"
+              echo "📊 Overall Code Coverage: $CODE_COVERAGE%"
+              
+              # Validate coverage requirement
+              if (( $(echo "$CODE_COVERAGE >= $COVERAGE_THRESHOLD" | bc -l) )); then
+                echo "✅ Code coverage is $CODE_COVERAGE%, which meets the $COVERAGE_THRESHOLD% requirement."
+              else
+                echo "❌ Code coverage is $CODE_COVERAGE%, which is below the $COVERAGE_THRESHOLD% requirement."
+                exit 1
+              fi
+            else
+              echo "⚠️ No code coverage data available"
+            fi
+            
+            echo "deploy-status=success" >> $GITHUB_OUTPUT
+            echo "deploy-id=$DEPLOY_ID" >> $GITHUB_OUTPUT
+            echo "✅ Deployment successful!"
+          else
+            echo "❌ Deployment failed. Final status: $DEPLOY_STATUS"
+            
+            # Parse test failures for detailed error reporting
+            echo "Test Failures:"
+            echo "$DEPLOY_STATUS_OUTPUT" | jq -r '.result.details.runTestResult.failures[]? | "Test: \(.name), Method: \(.methodName), Message: \(.message)"' || echo "No detailed test failure information available"
+            
+            echo "deploy-status=failed" >> $GITHUB_OUTPUT
+            echo "deploy-id=$DEPLOY_ID" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+        env:
+          ENV_NAME_UPPER: ${{ needs.detect-environment.outputs.target-env }}
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: rm -f ./server.key
+
+  # ===================================================================
+  # JOB 4: Auto-PR Creation (Production → PreProd)
+  # ===================================================================
+  create-auto-pr:
+    name: 🔄 Create Auto-PR
+    runs-on: ubuntu-latest
+    needs: [detect-environment]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: 🔄 Create Auto-PR: main → preprod
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const sourceBranch = 'main';
+            const targetBranch = 'preprod';
+            
+            try {
+              // Check for existing PR
+              const existingPRs = await github.rest.pulls.list({
+                owner,
+                repo,
+                state: 'open',
+                head: `${owner}:${sourceBranch}`,
+                base: targetBranch
+              });
+              
+              if (existingPRs.data.length > 0) {
+                console.log(`✅ PR already exists: #${existingPRs.data[0].number}`);
+                return;
+              }
+              
+              // Create new PR
+              const pr = await github.rest.pulls.create({
+                owner,
+                repo,
+                title: '🚀 Auto-PR: Deploy main to preprod',
+                head: sourceBranch,
+                base: targetBranch,
+                body: `**🤖 Automated PR created after main branch merge**
+                
+                **📋 Merge Details:**
+                - **Source:** main
+                - **Target:** preprod  
+                - **Triggered by:** ${{ github.actor }}
+                - **Commit:** ${{ github.sha }}
+                - **Workflow:** ${{ github.run_id }}
+                
+                **🎯 Purpose:**
+                This PR promotes main branch changes to preprod environment for validation.
+                
+                **✅ Action Required:**
+                Please review and approve for preprod deployment.
+                Add the **"Ready for PreProd"** label when ready to deploy.
+                
+                ---
+                *🤖 Auto-created by GitHub Actions after main branch merge*`
+              });
+              
+              console.log(`✅ Auto-PR created: #${pr.data.number}`);
+            } catch (error) {
+              console.error('❌ Failed to create auto-PR:', error.message);
+            }
+
+  # ===================================================================
+  # JOB 5: Notifications & Summary
+  # ===================================================================
+  notify-results:
+    name: 📢 Summary
+    runs-on: ubuntu-latest
+    needs: [detect-environment, validate-branch-source, salesforce-deploy]
+    if: always()
+    
+    steps:
+      - name: 📊 Deployment Summary
+        run: |
+          echo "## 🚀 Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ needs.detect-environment.outputs.target-env }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deploy Type:** ${{ needs.detect-environment.outputs.deploy-type }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Test Level:** ${{ needs.detect-environment.outputs.test-level }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Package:** ${{ needs.detect-environment.outputs.package-file }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** ${{ needs.salesforce-deploy.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deploy ID:** ${{ needs.salesforce-deploy.outputs.deploy-id }}" >> $GITHUB_STEP_SUMMARY
+          
+          if [[ "${{ needs.salesforce-deploy.result }}" == "success" ]]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "✅ **Deployment completed successfully!**" >> $GITHUB_STEP_SUMMARY
+          elif [[ "${{ needs.salesforce-deploy.outputs.deploy-status }}" == "skipped" ]]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "⚠️ **Deployment skipped - no Salesforce secrets configured**" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "❌ **Deployment failed - check logs for details**" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: 🎯 Comment on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const deployStatus = '${{ needs.salesforce-deploy.result }}';
+            const deployId = '${{ needs.salesforce-deploy.outputs.deploy-id }}';
+            const targetEnv = '${{ needs.detect-environment.outputs.target-env }}';
+            
+            let emoji = '✅';
+            let status = 'SUCCESSFUL';
+            
+            if (deployStatus === 'failure') {
+              emoji = '❌';
+              status = 'FAILED';
+            } else if ('${{ needs.salesforce-deploy.outputs.deploy-status }}' === 'skipped') {
+              emoji = '⚠️';
+              status = 'SKIPPED (No secrets configured)';
+            }
+            
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## ${emoji} Salesforce Deployment ${status}
+              
+              **Environment:** ${targetEnv}  
+              **Deploy ID:** ${deployId}
+              **Package:** ${{ needs.detect-environment.outputs.package-file }}
+              
+              [View detailed logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+              `
+            });

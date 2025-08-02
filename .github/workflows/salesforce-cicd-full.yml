@@ -1,0 +1,459 @@
+name: 🚀 Salesforce CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main, preprod ]
+    types: [opened, synchronize, labeled, closed]
+
+env:
+  # Salesforce CLI Configuration
+  SFDX_DISABLE_DNS_CHECK: true
+  SFDX_USE_GENERIC_UNIX_KEYCHAIN: true
+  SFDX_LOG_LEVEL: DEBUG
+
+jobs:
+  # ===================================================================
+  # JOB 1: Environment Detection & Setup
+  # ===================================================================
+  detect-environment:
+    name: 🔍 Detect Target Environment
+    runs-on: ubuntu-latest
+    outputs:
+      target-env: ${{ steps.env-detection.outputs.target-env }}
+      source-branch: ${{ steps.env-detection.outputs.source-branch }}
+      deploy-type: ${{ steps.env-detection.outputs.deploy-type }}
+      test-level: ${{ steps.env-detection.outputs.test-level }}
+      package-file: ${{ steps.env-detection.outputs.package-file }}
+    
+    steps:
+      - name: 📋 Environment Detection Logic
+        id: env-detection
+        run: |
+          echo "Event: ${{ github.event_name }}"
+          echo "Ref: ${{ github.ref }}"
+          echo "Base Ref: ${{ github.base_ref }}"
+          echo "Head Ref: ${{ github.head_ref }}"
+          
+          # Determine target environment based on branch and event
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            TARGET_ENV="production"
+            SOURCE_BRANCH="${{ github.event.head_commit.message }}"
+            SOURCE_BRANCH=$(echo "$SOURCE_BRANCH" | grep -oP 'from \K[^/]+/[^/]+' | cut -d'/' -f2 || echo "main")
+            DEPLOY_TYPE="validate"
+            TEST_LEVEL="RunLocalTests"
+          elif [[ "${{ github.event_name }}" == "pull_request" && "${{ github.base_ref }}" == "preprod" ]]; then
+            TARGET_ENV="preprod"
+            SOURCE_BRANCH="${{ github.head_ref }}"
+            DEPLOY_TYPE="deploy"
+            TEST_LEVEL="RunLocalTests"
+          else
+            TARGET_ENV="development"
+            SOURCE_BRANCH="${{ github.head_ref }}"
+            DEPLOY_TYPE="deploy"
+            TEST_LEVEL="NoTestRun"
+          fi
+          
+          # Package file based on source branch
+          PACKAGE_FILE="manifests/package_${SOURCE_BRANCH}.xml"
+          
+          echo "target-env=$TARGET_ENV" >> $GITHUB_OUTPUT
+          echo "source-branch=$SOURCE_BRANCH" >> $GITHUB_OUTPUT
+          echo "deploy-type=$DEPLOY_TYPE" >> $GITHUB_OUTPUT
+          echo "test-level=$TEST_LEVEL" >> $GITHUB_OUTPUT
+          echo "package-file=$PACKAGE_FILE" >> $GITHUB_OUTPUT
+          
+          echo "🎯 Target Environment: $TARGET_ENV"
+          echo "🌿 Source Branch: $SOURCE_BRANCH"
+          echo "🚀 Deploy Type: $DEPLOY_TYPE"
+          echo "🧪 Test Level: $TEST_LEVEL"
+          echo "📦 Package File: $PACKAGE_FILE"
+
+  # ===================================================================
+  # JOB 2: Code Quality & Static Analysis
+  # ===================================================================
+  code-quality:
+    name: 🔍 Code Quality Analysis
+    runs-on: ubuntu-latest
+    needs: detect-environment
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 📦 Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: 🔧 Install Salesforce CLI
+        run: |
+          npm install -g @salesforce/cli
+          sf --version
+
+      - name: 🔑 Setup JWT Authentication
+        run: |
+          echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', needs.detect-environment.outputs.target-env)] }}" | base64 -d > ./server.key
+          
+      - name: 🏗️ Authenticate to Salesforce
+        run: |
+          sf org login jwt \
+            --client-id "${{ secrets[format('SF_{0}_CLIENT_ID', needs.detect-environment.outputs.target-env)] }}" \
+            --jwt-key-file ./server.key \
+            --username "${{ secrets[format('SF_{0}_USERNAME', needs.detect-environment.outputs.target-env)] }}" \
+            --alias target-org \
+            --instance-url "${{ secrets[format('SF_{0}_INSTANCE_URL', needs.detect-environment.outputs.target-env)] }}"
+
+      - name: 📋 Validate Package Manifest
+        run: |
+          PACKAGE_FILE="${{ needs.detect-environment.outputs.package-file }}"
+          if [[ ! -f "$PACKAGE_FILE" ]]; then
+            echo "❌ Error: Package manifest ($PACKAGE_FILE) not found!"
+            echo "📁 Available manifests:"
+            ls -la manifests/ || echo "No manifests directory found"
+            exit 1
+          fi
+          echo "✅ Package manifest found: $PACKAGE_FILE"
+
+      - name: 🧪 Run Apex Tests & Generate Coverage
+        run: |
+          sf project deploy validate \
+            --manifest "${{ needs.detect-environment.outputs.package-file }}" \
+            --target-org target-org \
+            --test-level "${{ needs.detect-environment.outputs.test-level }}" \
+            --coverage-formatters json \
+            --results-dir coverage \
+            --wait 30
+
+      - name: 📊 Generate SonarQube Coverage Report
+        if: always()
+        run: |
+          mkdir -p coverage-reports
+          
+          # Check if coverage file exists
+          if [[ -f "coverage/coverage/coverage.json" ]]; then
+            echo "📈 Converting Salesforce coverage to SonarQube format..."
+            
+            # Generate XML coverage report
+            cat > convert_coverage.js << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          
+          try {
+            const coverageData = JSON.parse(fs.readFileSync('coverage/coverage/coverage.json', 'utf8'));
+            
+            let xmlContent = '<?xml version="1.0"?>\n<coverage version="1">\n';
+            
+            Object.entries(coverageData).forEach(([className, classData]) => {
+              const cleanClassName = className.replace('no-map/', '');
+              xmlContent += `  <file path="force-app/main/default/classes/${cleanClassName}.cls">\n`;
+              
+              if (classData.statementMap && Object.keys(classData.statementMap).length > 0) {
+                const firstStmt = Math.min(...Object.keys(classData.statementMap).map(Number));
+                const offset = firstStmt === 1 ? 0 : firstStmt - 1;
+                
+                Object.entries(classData.statementMap).forEach(([stmtId, stmt]) => {
+                  for (let line = stmt.start.line - offset; line <= stmt.end.line - offset; line++) {
+                    const covered = classData.s[stmtId] === 1 ? 'true' : 'false';
+                    xmlContent += `    <lineToCover lineNumber="${line}" covered="${covered}"/>\n`;
+                  }
+                });
+              } else {
+                xmlContent += '    <lineToCover lineNumber="1" covered="false"/>\n';
+              }
+              
+              xmlContent += '  </file>\n';
+            });
+            
+            xmlContent += '</coverage>';
+            
+            fs.writeFileSync('coverage-reports/coverage.xml', xmlContent);
+            console.log('✅ Coverage report generated successfully');
+          } catch (error) {
+            console.error('❌ Error generating coverage report:', error.message);
+            // Create empty coverage file to prevent SonarQube failure
+            fs.writeFileSync('coverage-reports/coverage.xml', '<?xml version="1.0"?>\n<coverage version="1"></coverage>');
+          }
+          EOF
+            
+            node convert_coverage.js
+          else
+            echo "⚠️ No coverage data found, creating empty coverage report"
+            echo '<?xml version="1.0"?><coverage version="1"></coverage>' > coverage-reports/coverage.xml
+          fi
+
+      - name: 🔍 SonarQube Scan
+        uses: sonarqube-quality-gate-action@master
+        with:
+          scanMetadataReportFile: coverage-reports/coverage.xml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: rm -f ./server.key
+
+  # ===================================================================
+  # JOB 3: Salesforce Deployment
+  # ===================================================================
+  salesforce-deploy:
+    name: 🚀 Deploy to ${{ needs.detect-environment.outputs.target-env }}
+    runs-on: ubuntu-latest
+    needs: [detect-environment, code-quality]
+    if: always() && (needs.code-quality.result == 'success' || needs.code-quality.result == 'skipped')
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 📦 Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: 🔧 Install Salesforce CLI
+        run: |
+          npm install -g @salesforce/cli
+          sf --version
+
+      - name: 🔑 Setup JWT Authentication
+        run: |
+          # Handle different private key formats
+          if [[ "${{ needs.detect-environment.outputs.target-env }}" == "preprod" ]]; then
+            echo "Using base64 decoded private key for preprod..."
+            echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', needs.detect-environment.outputs.target-env)] }}" | base64 -d | tr '|' '\n' > ./server.key
+          else
+            echo "Using standard private key format..."
+            echo "${{ secrets[format('SF_{0}_PRIVATE_KEY', needs.detect-environment.outputs.target-env)] }}" | tr '|' '\n' > ./server.key
+          fi
+
+      - name: 🏗️ Authenticate to Salesforce
+        run: |
+          sf org login jwt \
+            --client-id "${{ secrets[format('SF_{0}_CLIENT_ID', needs.detect-environment.outputs.target-env)] }}" \
+            --jwt-key-file ./server.key \
+            --username "${{ secrets[format('SF_{0}_USERNAME', needs.detect-environment.outputs.target-env)] }}" \
+            --alias target-org \
+            --instance-url "${{ secrets[format('SF_{0}_INSTANCE_URL', needs.detect-environment.outputs.target-env)] }}"
+
+      - name: 📦 Validate Package Manifest
+        run: |
+          PACKAGE_FILE="${{ needs.detect-environment.outputs.package-file }}"
+          if [[ ! -f "$PACKAGE_FILE" ]]; then
+            echo "❌ Error: Package manifest ($PACKAGE_FILE) not found!"
+            exit 1
+          fi
+          echo "✅ Package manifest validated: $PACKAGE_FILE"
+
+      - name: 🚀 Deploy/Validate to Salesforce
+        id: deploy
+        run: |
+          PACKAGE_FILE="${{ needs.detect-environment.outputs.package-file }}"
+          TEST_LEVEL="${{ needs.detect-environment.outputs.test-level }}"
+          DEPLOY_TYPE="${{ needs.detect-environment.outputs.deploy-type }}"
+          
+          echo "🎯 Target: ${{ needs.detect-environment.outputs.target-env }}"
+          echo "📦 Package: $PACKAGE_FILE"
+          echo "🧪 Test Level: $TEST_LEVEL"
+          echo "🚀 Deploy Type: $DEPLOY_TYPE"
+          
+          if [[ "$DEPLOY_TYPE" == "validate" ]]; then
+            echo "🔍 Starting validation..."
+            DEPLOY_OUTPUT=$(sf project deploy validate \
+              --manifest "$PACKAGE_FILE" \
+              --target-org target-org \
+              --test-level "$TEST_LEVEL" \
+              --json \
+              --wait 30)
+          else
+            echo "🚀 Starting deployment..."
+            DEPLOY_OUTPUT=$(sf project deploy start \
+              --manifest "$PACKAGE_FILE" \
+              --target-org target-org \
+              --test-level "$TEST_LEVEL" \
+              --json \
+              --wait 30)
+          fi
+          
+          echo "Deploy output: $DEPLOY_OUTPUT"
+          
+          # Parse deployment result
+          DEPLOY_STATUS=$(echo "$DEPLOY_OUTPUT" | jq -r '.result.response.success // .result.success // false')
+          DEPLOY_ID=$(echo "$DEPLOY_OUTPUT" | jq -r '.result.response.id // .result.id // "unknown"')
+          
+          echo "deploy-status=$DEPLOY_STATUS" >> $GITHUB_OUTPUT
+          echo "deploy-id=$DEPLOY_ID" >> $GITHUB_OUTPUT
+          
+          if [[ "$DEPLOY_STATUS" == "true" ]]; then
+            echo "✅ Deployment successful!"
+          else
+            echo "❌ Deployment failed!"
+            exit 1
+          fi
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: rm -f ./server.key
+
+  # ===================================================================
+  # JOB 4: Auto-PR Creation (Production → Staging)
+  # ===================================================================
+  create-auto-pr:
+    name: 🔄 Create Auto-PR
+    runs-on: ubuntu-latest
+    needs: [detect-environment, salesforce-deploy]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.salesforce-deploy.result == 'success'
+    
+    steps:
+      - name: 🛒 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: 🔄 Create Auto-PR: main → preprod
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const sourceBranch = 'main';
+            const targetBranch = 'preprod';
+            
+            try {
+              // Check for existing PR
+              const existingPRs = await github.rest.pulls.list({
+                owner,
+                repo,
+                state: 'open',
+                head: `${owner}:${sourceBranch}`,
+                base: targetBranch
+              });
+              
+              if (existingPRs.data.length > 0) {
+                console.log(`✅ PR already exists: #${existingPRs.data[0].number}`);
+                return;
+              }
+              
+              // Create new PR
+              const pr = await github.rest.pulls.create({
+                owner,
+                repo,
+                title: '🚀 Auto-PR: Deploy main to preprod',
+                head: sourceBranch,
+                base: targetBranch,
+                body: `**🤖 Automated PR created after successful main deployment**
+                
+                **📋 Deployment Details:**
+                - **Source:** main
+                - **Target:** preprod  
+                - **Triggered by:** ${{ github.actor }}
+                - **Commit:** ${{ github.sha }}
+                - **Deploy ID:** ${{ needs.salesforce-deploy.outputs.deploy-id }}
+                
+                **✅ Production Validation:**
+                Production validation completed successfully with ID: ${{ needs.salesforce-deploy.outputs.deploy-id }}
+                
+                **🎯 Next Stage:**
+                This PR promotes main branch changes to preprod environment.
+                
+                **✅ Action Required:**
+                Please review and approve for preprod deployment.
+                
+                ---
+                *🤖 Auto-created by GitHub Actions after main branch deployment*`
+              });
+              
+              console.log(`✅ Auto-PR created: #${pr.data.number}`);
+            } catch (error) {
+              console.error('❌ Failed to create auto-PR:', error.message);
+            }
+
+  # ===================================================================
+  # JOB 5: Notifications
+  # ===================================================================
+  notify-results:
+    name: 📢 Send Notifications
+    runs-on: ubuntu-latest
+    needs: [detect-environment, salesforce-deploy]
+    if: always()
+    
+    steps:
+      - name: 📢 Slack Notification - Success
+        if: needs.salesforce-deploy.result == 'success'
+        uses: 8398a7/action-slack@v3
+        with:
+          status: success
+          channel: ${{ secrets.SLACK_CHANNEL }}
+          text: |
+            🚀 *Salesforce Deployment SUCCESSFUL* 🚀
+            
+            *Deployment Details:*
+            • Environment: *${{ needs.detect-environment.outputs.target-env }}*
+            • Source Branch: `${{ needs.detect-environment.outputs.source-branch }}`
+            • Deploy Type: ${{ needs.detect-environment.outputs.deploy-type }}
+            • Deploy ID: ${{ needs.salesforce-deploy.outputs.deploy-id }}
+            
+            *Quick Links:*
+            🔗 <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|GitHub Actions Run>
+            📦 Package: ${{ needs.detect-environment.outputs.package-file }}
+            
+            _Deployment completed successfully!_ ✅
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 📢 Slack Notification - Failure
+        if: needs.salesforce-deploy.result == 'failure'
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          channel: ${{ secrets.SLACK_CHANNEL }}
+          text: |
+            ❌ *Salesforce Deployment FAILED* ❌
+            
+            *Deployment Details:*
+            • Environment: *${{ needs.detect-environment.outputs.target-env }}*
+            • Source Branch: `${{ needs.detect-environment.outputs.source-branch }}`
+            • Deploy Type: ${{ needs.detect-environment.outputs.deploy-type }}
+            
+            *Debug Links:*
+            🔗 <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|GitHub Actions Run>
+            📦 Package: ${{ needs.detect-environment.outputs.package-file }}
+            
+            _Please check the logs for failure details_ ❌
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 🎯 Summary Comment on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const deployStatus = '${{ needs.salesforce-deploy.result }}';
+            const deployId = '${{ needs.salesforce-deploy.outputs.deploy-id }}';
+            const targetEnv = '${{ needs.detect-environment.outputs.target-env }}';
+            
+            const emoji = deployStatus === 'success' ? '✅' : '❌';
+            const status = deployStatus === 'success' ? 'SUCCESSFUL' : 'FAILED';
+            
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## ${emoji} Salesforce Deployment ${status}
+              
+              **Environment:** ${targetEnv}  
+              **Deploy ID:** ${deployId}
+              **Package:** ${{ needs.detect-environment.outputs.package-file }}
+              
+              [View detailed logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+              `
+            });
